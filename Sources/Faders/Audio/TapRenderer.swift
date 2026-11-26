@@ -15,8 +15,9 @@ import CoreAudio
 /// per channel, on either side. Sample rates always match, because the
 /// aggregate device resamples the tap to the output's rate before we see it.
 final class TapRenderer: @unchecked Sendable {
-    // @unchecked: `targetBits` and `heardBits` are atomic, `layout` never
-    // changes, and `current` is only ever touched by the audio thread.
+    // @unchecked: `targetBits`, `heardBits` and `renderCalls` are atomic,
+    // `layout` never changes, and `current` is only ever touched by the audio
+    // thread.
 
     /// The gain the UI asked for. It's written on the main thread and read on the
     /// audio thread, so a plain `Float` would be a data race: the compiler is free
@@ -31,6 +32,9 @@ final class TapRenderer: @unchecked Sendable {
     /// silence (see `hasHeardSound`).
     private let heardBits = UnsafeAtomic<Bool>.create(false)
 
+    /// Counts calls to `render` (see `callbackCount`).
+    private let renderCalls = UnsafeAtomic<Int>.create(0)
+
     let layout: RenderLayout
 
     init(gain: Float, layout: RenderLayout) {
@@ -44,6 +48,7 @@ final class TapRenderer: @unchecked Sendable {
     deinit {
         targetBits.destroy()
         heardBits.destroy()
+        renderCalls.destroy()
     }
 
     /// 0.0 = silent, 1.0 = unchanged. Safe to set from any thread.
@@ -59,8 +64,16 @@ final class TapRenderer: @unchecked Sendable {
     /// this is the only way to tell that we're allowed to hear the app.
     var hasHeardSound: Bool { heardBits.load(ordering: .relaxed) }
 
+    /// How many times Core Audio has called `render`. Safe to read from any
+    /// thread. A tap whose app is playing should see this go up all the time;
+    /// if it stands still, the callback has stopped coming (see `TapWatchdog`).
+    var callbackCount: Int { renderCalls.load(ordering: .relaxed) }
+
     /// Called by Core Audio for every buffer.
     func render(from input: UnsafePointer<AudioBufferList>, to output: UnsafeMutablePointer<AudioBufferList>) {
+        // Relaxed, like the gain: it's a lone counter that publishes nothing else.
+        renderCalls.wrappingIncrement(ordering: .relaxed)
+
         let inputBuffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
         let outputBuffers = UnsafeMutableAudioBufferListPointer(output)
         let source = StereoSource(inputBuffers, tapBuffers: layout.tapBuffers)

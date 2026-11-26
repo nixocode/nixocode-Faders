@@ -211,3 +211,185 @@ final class WebKitOwnerTests: XCTestCase {
         XCTAssertNil(AudioAppScanner.appName(in: "WebThumbnailExtension Graphics and Media", among: apps))
     }
 }
+
+/// Which changes of the output's sample rate rebuild the taps (AirPods
+/// switching to call quality and back).
+final class RateChangeTests: XCTestCase {
+
+    private let start = Date(timeIntervalSinceReferenceDate: 0)
+
+    func testCallQualityRebuilds() {
+        var rates = RateChangeGuard(rate: 48_000)
+        XCTAssertEqual(rates.check(24_000, hasTaps: true, at: start), .rebuild)
+        XCTAssertEqual(rates.rate, 24_000)
+    }
+
+    /// Core Audio also sends notifications that change nothing.
+    func testSameRateIsNoChange() {
+        var rates = RateChangeGuard(rate: 48_000)
+        XCTAssertEqual(rates.check(48_000, hasTaps: true, at: start), .ignore)
+    }
+
+    /// A failed reading must not become the baseline, or the real change
+    /// after it would look like no change.
+    func testFailedReadingIsIgnoredAndNotRemembered() {
+        var rates = RateChangeGuard(rate: 48_000)
+        XCTAssertEqual(rates.check(0, hasTaps: true, at: start), .ignore)
+        XCTAssertEqual(rates.rate, 48_000)
+        XCTAssertEqual(rates.check(24_000, hasTaps: true, at: start + 1), .rebuild)
+    }
+
+    /// If the rate couldn't be read when the output was chosen, the taps may
+    /// have been built at any rate, so the first real reading counts.
+    func testUnknownStartingRate() {
+        var rates = RateChangeGuard(rate: 0)
+        XCTAssertEqual(rates.check(48_000, hasTaps: true, at: start), .rebuild)
+    }
+
+    /// No taps, nothing to rebuild; but taps built later get the new rate, so
+    /// it's remembered.
+    func testWithoutTapsTheRateIsOnlyRemembered() {
+        var rates = RateChangeGuard(rate: 48_000)
+        XCTAssertEqual(rates.check(24_000, hasTaps: false, at: start), .ignore)
+        XCTAssertEqual(rates.check(24_000, hasTaps: true, at: start + 1), .ignore)
+        XCTAssertEqual(rates.check(48_000, hasTaps: true, at: start + 2), .rebuild)
+    }
+
+    /// Building taps can itself switch AirPods to call quality and back. The
+    /// fourth change within a minute stops the rebuilding, for good.
+    func testStopsGoingRoundInCircles() {
+        var rates = RateChangeGuard(rate: 48_000)
+        XCTAssertEqual(rates.check(24_000, hasTaps: true, at: start), .rebuild)
+        XCTAssertEqual(rates.check(48_000, hasTaps: true, at: start + 10), .rebuild)
+        XCTAssertEqual(rates.check(24_000, hasTaps: true, at: start + 20), .rebuild)
+        XCTAssertEqual(rates.check(48_000, hasTaps: true, at: start + 30), .stop)
+        XCTAssertEqual(rates.check(24_000, hasTaps: true, at: start + 600), .ignore)
+    }
+
+    /// Only the last minute counts: a change every 25 s never reaches the limit.
+    func testChangesSpreadOutKeepRebuilding() {
+        var rates = RateChangeGuard(rate: 48_000)
+        for change in 0..<12 {
+            let rate: Double = change.isMultiple(of: 2) ? 24_000 : 48_000
+            XCTAssertEqual(rates.check(rate, hasTaps: true, at: start + Double(change) * 25), .rebuild, "change \(change)")
+        }
+    }
+}
+
+/// Noticing a tap whose callback stopped coming while its app plays. The
+/// mixer looks once a second, so the tests do too.
+final class TapWatchdogTests: XCTestCase {
+
+    private let start = Date(timeIntervalSinceReferenceDate: 0)
+
+    private func look(
+        _ watchdog: inout TapWatchdog, at second: Double, callbacks: Int, isPlaying: Bool = true, app: String = "app"
+    ) -> TapWatchdog.Verdict {
+        watchdog.check(app, callbacks: callbacks, isPlaying: isPlaying, at: start + second)
+    }
+
+    func testRunningTapIsLeftAlone() {
+        var watchdog = TapWatchdog()
+        for second in 0..<10 {
+            XCTAssertEqual(look(&watchdog, at: Double(second), callbacks: second * 90), .wait)
+        }
+    }
+
+    /// The device idles on purpose while its app plays nothing.
+    func testQuietAppIsLeftAlone() {
+        var watchdog = TapWatchdog()
+        for second in 0..<10 {
+            XCTAssertEqual(look(&watchdog, at: Double(second), callbacks: 500, isPlaying: false), .wait)
+        }
+    }
+
+    func testStalledTapIsRebuiltAfterTwoSeconds() {
+        var watchdog = TapWatchdog()
+        XCTAssertEqual(look(&watchdog, at: 0, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 1, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 2, callbacks: 500), .rebuild)
+    }
+
+    /// The clock starts at the first look that finds the app playing, not
+    /// at the last callback before it started.
+    func testClockStartsWhenTheAppPlays() {
+        var watchdog = TapWatchdog()
+        XCTAssertEqual(look(&watchdog, at: 0, callbacks: 500, isPlaying: false), .wait)
+        XCTAssertEqual(look(&watchdog, at: 1, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 2, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 3, callbacks: 500), .rebuild)
+    }
+
+    /// A tap that stalls again after its rebuild, without ever running, means
+    /// the app is better off at its own volume.
+    func testRebuiltTapThatStallsTooIsGivenUp() {
+        var watchdog = TapWatchdog()
+        XCTAssertEqual(look(&watchdog, at: 0, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 1, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 2, callbacks: 500), .rebuild)
+
+        watchdog.restart("app")   // the new tap starts reading; its count starts at zero
+        XCTAssertEqual(look(&watchdog, at: 3, callbacks: 0), .wait)
+        XCTAssertEqual(look(&watchdog, at: 4, callbacks: 0), .wait)
+        XCTAssertEqual(look(&watchdog, at: 5, callbacks: 0), .giveUp)
+    }
+
+    /// Once the rebuilt tap runs, a later stall gets a rebuild again.
+    func testRunningAgainEarnsAnotherRebuild() {
+        var watchdog = TapWatchdog()
+        XCTAssertEqual(look(&watchdog, at: 0, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 1, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 2, callbacks: 500), .rebuild)
+
+        watchdog.restart("app")
+        XCTAssertEqual(look(&watchdog, at: 3, callbacks: 0), .wait)
+        XCTAssertEqual(look(&watchdog, at: 4, callbacks: 90), .wait)    // it runs
+        XCTAssertEqual(look(&watchdog, at: 5, callbacks: 90), .wait)
+        XCTAssertEqual(look(&watchdog, at: 6, callbacks: 90), .rebuild)
+    }
+
+    /// After the Mac sleeps, the first look finds the old count. That gap
+    /// isn't a stall; a stall after it still is.
+    func testSleepIsNotAStall() {
+        var watchdog = TapWatchdog()
+        XCTAssertEqual(look(&watchdog, at: 0, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 1, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 3_600, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 3_601, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 3_602, callbacks: 500), .rebuild)
+    }
+
+    /// A tap that has just started reading gets the full two seconds.
+    func testRestartTimesAfresh() {
+        var watchdog = TapWatchdog()
+        XCTAssertEqual(look(&watchdog, at: 0, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 1, callbacks: 500), .wait)
+        watchdog.restart("app")
+        XCTAssertEqual(look(&watchdog, at: 2, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 3, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 4, callbacks: 500), .rebuild)
+    }
+
+    /// An app whose tap went away (back to 100%, say) starts over.
+    func testForgottenAppStartsOver() {
+        var watchdog = TapWatchdog()
+        XCTAssertEqual(look(&watchdog, at: 0, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 1, callbacks: 500), .wait)
+        XCTAssertEqual(look(&watchdog, at: 2, callbacks: 500), .rebuild)
+
+        watchdog.forget("app")
+        XCTAssertEqual(look(&watchdog, at: 3, callbacks: 0), .wait)
+        XCTAssertEqual(look(&watchdog, at: 4, callbacks: 0), .wait)
+        XCTAssertEqual(look(&watchdog, at: 5, callbacks: 0), .rebuild)
+    }
+
+    func testAppsAreWatchedSeparately() {
+        var watchdog = TapWatchdog()
+        for second in 0..<2 {
+            XCTAssertEqual(look(&watchdog, at: Double(second), callbacks: 500, app: "stuck"), .wait)
+            XCTAssertEqual(look(&watchdog, at: Double(second), callbacks: second * 90, app: "fine"), .wait)
+        }
+        XCTAssertEqual(look(&watchdog, at: 2, callbacks: 500, app: "stuck"), .rebuild)
+        XCTAssertEqual(look(&watchdog, at: 2, callbacks: 180, app: "fine"), .wait)
+    }
+}

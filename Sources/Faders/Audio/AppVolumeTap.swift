@@ -58,6 +58,14 @@ final class AppVolumeTap {
     /// True once real sound has come through the tap (see `TapRenderer.hasHeardSound`).
     var hasHeardSound: Bool { renderer?.hasHeardSound ?? false }
 
+    /// How many times the render callback has run (see `TapRenderer.callbackCount`).
+    var callbackCount: Int { renderer?.callbackCount ?? 0 }
+
+    /// Set by the mixer when this tap has to be rebuilt even though its app
+    /// and output haven't changed: the output's sample rate changed, or the
+    /// render callback stopped coming. See `MixerModel.syncTap`.
+    var isStale = false
+
     /// Turns a slider level into the factor each sample is multiplied by.
     ///
     /// We hear loudness on a roughly logarithmic scale, so multiplying by the
@@ -92,7 +100,8 @@ final class AppVolumeTap {
 
     private static let log = Logger(subsystem: "Faders", category: "AppVolumeTap")
 
-    private let appName: String
+    /// For log messages.
+    let appName: String
 
     /// Takes over the app's audio: from now on it's muted, until `startIO()` plays
     /// it through us. Returns nil if Core Audio refused.

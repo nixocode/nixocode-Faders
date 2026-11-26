@@ -36,6 +36,12 @@ import os
 /// tap has delivered real sound, we check: if an app plays for several seconds
 /// and its tap hears nothing, we let the app go (it plays normally again) and
 /// show the permission hint. See `checkAccess`.
+///
+/// **If a tap stops running.** Bluetooth headphones that switch to call quality
+/// and back stay the same device; only their sample rate changes, and a running
+/// tap can't follow that. So every tap is rebuilt when the output's rate
+/// changes (see `RateChangeGuard`). And a tap whose render callback stops
+/// coming while its app plays is rebuilt once, then let go (see `TapWatchdog`).
 @MainActor
 @Observable
 final class MixerModel {
@@ -61,7 +67,7 @@ final class MixerModel {
 
     /// True when macOS refused to let us control an app — almost always because
     /// the audio-recording permission is off. The UI shows a hint.
-    var permissionProblem: Bool { !failedAppIDs.isEmpty }
+    var permissionProblem: Bool { failedApps.values.contains(.refused) }
 
     /// True if any app is set to something other than 100% (enables "Reset All").
     var hasCustomLevels: Bool { settings.values.contains { $0.isCustom } }
@@ -93,6 +99,14 @@ final class MixerModel {
     /// the user answers the permission prompt; see `AppVolumeTap`.)
     private let silenceMeansNoAccess: TimeInterval = 8
 
+    /// How long the output's sample rate must stay put before we act on it.
+    /// Core Audio sends several notifications while Bluetooth settles into
+    /// call quality or back.
+    private let rateSettleTime: TimeInterval = 0.15
+
+    /// How often the watchdog looks at the taps being read (see `TapWatchdog`).
+    private let watchdogInterval: TimeInterval = 1
+
     // MARK: Private state
 
     /// Per-app settings, remembered between launches (keyed by `AudioApp.id`).
@@ -108,8 +122,17 @@ final class MixerModel {
     /// When we last heard each app play.
     @ObservationIgnored private var lastPlayed: [String: Date] = [:]
 
-    /// Apps we failed to control; we don't retry them until the user does.
-    private var failedAppIDs: Set<String> = []
+    /// Apps we failed to control, and why; we don't retry them until the user does.
+    private var failedApps: [String: Failure] = [:]
+
+    private enum Failure {
+        /// macOS refused, or let us hear only silence: almost always the
+        /// audio-recording permission, so the panel shows the hint.
+        case refused
+        /// The tap stopped working, and a new one couldn't take over. Not
+        /// something the permission setting can fix, so no hint.
+        case stopped
+    }
 
     /// True once any tap has delivered real sound: proof that macOS lets us
     /// hear app audio, so silence from then on is just silence.
@@ -132,6 +155,23 @@ final class MixerModel {
     /// Tell us when the current device's volume or mute changes — from the volume
     /// keys, Control Center, or another app. Replaced whenever the device changes.
     @ObservationIgnored private var outputLevelListeners: [PropertyListener] = []
+
+    /// Tells us when the current device's sample rate changes (AirPods switching
+    /// to call quality and back). Replaced whenever the device changes.
+    @ObservationIgnored private var outputRateListener: PropertyListener?
+
+    /// Decides which rate changes rebuild the taps. A new one for every device.
+    @ObservationIgnored private var rateChanges = RateChangeGuard(rate: 0)
+
+    /// Counts sample-rate notifications, so that of a quick burst only the
+    /// last one is acted on.
+    @ObservationIgnored private var rateNotifications = 0
+
+    /// Notices taps whose render callback stopped coming (see `TapWatchdog`).
+    @ObservationIgnored private var watchdog = TapWatchdog()
+
+    /// True while the watchdog's next look is scheduled.
+    @ObservationIgnored private var isWatchdogRunning = false
 
     /// True while the user drags the output slider. The device reports every
     /// change we make back to us; applying those echoes mid-drag would make the
@@ -237,13 +277,13 @@ final class MixerModel {
     func resetAll() {
         settings.removeAll()
         AppSetting.saveAll(settings)
-        failedAppIDs.removeAll()
+        failedApps.removeAll()
         releaseAllTaps()
     }
 
     private func userChangedSetting(of app: AudioApp) {
         AppSetting.saveAll(settings)
-        failedAppIDs.remove(app.id)    // the user is trying again
+        failedApps[app.id] = nil    // the user is trying again
         syncTap(for: app)
     }
 
@@ -260,7 +300,51 @@ final class MixerModel {
         outputLevelListeners = newOutput?.observeLevels { [weak self] in self?.readOutputLevels() } ?? []
         readOutputLevels()
 
+        // And to its sample rate, starting from the rate it has now. A new
+        // device also starts with a clean slate of rate-change rebuilds.
+        outputRateListener = newOutput?.observeSampleRate { [weak self] in self?.outputRateChanged() }
+        rateChanges = RateChangeGuard(rate: newOutput?.sampleRate ?? 0)
+        rateNotifications += 1   // a check still waiting was about the old device
+
         refresh()   // moves every tap over to the new device
+    }
+
+    /// The output's sample rate changed: most likely Bluetooth headphones
+    /// switching to call quality or back.
+    private func outputRateChanged() {
+        rateNotifications += 1
+        let notification = rateNotifications
+        DispatchQueue.main.asyncAfter(deadline: .now() + rateSettleTime) { [weak self] in
+            guard let self, self.rateNotifications == notification else { return }   // another one came
+            self.outputRateSettled()
+        }
+    }
+
+    /// Rebuilds every tap at the output's new rate, unless that's no change
+    /// or rate changes come too often (see `RateChangeGuard`).
+    private func outputRateSettled() {
+        guard let output else { return }
+        let oldRate = rateChanges.rate
+        let newRate = output.sampleRate
+
+        switch rateChanges.check(newRate, hasTaps: !taps.isEmpty, at: Date()) {
+        case .ignore:
+            break
+        case .rebuild:
+            Self.log.notice("""
+                \(output.name, privacy: .public) went from \(oldRate, format: .fixed(precision: 0)) to \
+                \(newRate, format: .fixed(precision: 0)) Hz: rebuilding \(self.taps.count) tap(s)
+                """)
+            // `syncTap` builds each new tap before it lets go of the old one.
+            taps.values.forEach { $0.isStale = true }
+            refresh()
+        case .stop:
+            Self.log.error("""
+                \(output.name, privacy: .public) changed its sample rate again (\(newRate, format: .fixed(precision: 0)) Hz) after \
+                \(RateChangeGuard.maxRebuilds) rebuilds in \(Int(RateChangeGuard.period)) s. Building taps may \
+                itself be switching it to call quality and back, so Faders ignores its rate until the output changes.
+                """)
+        }
     }
 
     private func readOutputDevices() {
@@ -307,25 +391,32 @@ final class MixerModel {
         }
 
         // A tap covers a fixed set of processes on one device. If the app started
-        // a new helper or the output changed, build a new tap *before* letting go
-        // of the old one, so the app never slips out at full volume in between.
+        // a new helper, the output changed or the tap went stale (see `isStale`),
+        // build a new tap *before* letting go of the old one, so the app never
+        // slips out at full volume in between.
         var replacedTap: AppVolumeTap?
-        if let tap = taps[app.id], tap.processObjectIDs == app.processObjectIDs, tap.outputUID == output.uid {
+        if let tap = taps[app.id], !tap.isStale,
+           tap.processObjectIDs == app.processObjectIDs, tap.outputUID == output.uid {
             // Up to date.
         } else {
-            guard !failedAppIDs.contains(app.id) else { return }
+            guard failedApps[app.id] == nil else { return }
             guard let newTap = AppVolumeTap(
                 appName: app.name,
                 processObjectIDs: app.processObjectIDs,
                 output: output,
                 volume: setting.effectiveVolume
             ) else {
-                giveUp(on: app.id)
+                // If a stale tap can't be replaced, the device is the likely
+                // cause (Bluetooth mid-switch, say), not the permission.
+                giveUp(on: app.id, because: taps[app.id]?.isStale == true ? .stopped : .refused)
                 return
             }
             // The tap starts reading in the background; these tell us how it went.
             newTap.onStartedReading = { [weak self, weak newTap] in
                 guard let self, let newTap, self.taps[app.id] === newTap else { return }
+                // From now on its callback should come whenever the app plays.
+                self.watchdog.restart(app.id)
+                self.startWatchdog()
                 // Not "if it's playing": a new tap can make the app restart its
                 // output, so right now it may briefly report that it isn't. The
                 // check looks again when it ends and only acts if it's playing then.
@@ -386,20 +477,207 @@ final class MixerModel {
         }
     }
 
+    /// Starts the watchdog's look at the taps being read, once a second,
+    /// unless it's running already. It stops by itself once no tap is read.
+    private func startWatchdog() {
+        guard !isWatchdogRunning else { return }
+        isWatchdogRunning = true
+        scheduleWatchdog()
+    }
+
+    private func scheduleWatchdog() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + watchdogInterval) { [weak self] in
+            self?.watchTaps()
+        }
+    }
+
+    /// Makes sure every tap being read really runs while its app plays. One
+    /// that stopped is rebuilt; if the new one doesn't run either, the app is
+    /// let go and plays at its own level (see `TapWatchdog`).
+    private func watchTaps() {
+        let reading = taps.filter { $0.value.isReading }
+        guard !reading.isEmpty else {
+            isWatchdogRunning = false   // until a tap starts reading again
+            return
+        }
+
+        let now = Date()
+        var stalled: [String] = []
+        var dead: [String] = []
+        for (id, tap) in reading {
+            let isPlaying = AudioAppScanner.isPlaying(tap.processObjectIDs)
+            switch watchdog.check(id, callbacks: tap.callbackCount, isPlaying: isPlaying, at: now) {
+            case .wait: break
+            case .rebuild: stalled.append(id)
+            case .giveUp: dead.append(id)
+            }
+        }
+
+        for id in stalled {
+            guard let tap = taps[id] else { continue }
+            Self.log.error("\(tap.appName, privacy: .public) is playing, but its tap's callback stopped coming: rebuilding the tap")
+            tap.isStale = true
+        }
+        for id in dead {
+            guard let tap = taps[id] else { continue }
+            Self.log.error("\(tap.appName, privacy: .public)'s rebuilt tap didn't run either: letting the app play at its own level")
+            giveUp(on: id, because: .stopped)
+        }
+        if !stalled.isEmpty { refresh() }   // `syncTap` builds the new taps before letting go of the old
+
+        scheduleWatchdog()
+    }
+
     /// Stops trying to control an app until the user touches its slider again.
-    private func giveUp(on id: String) {
+    private func giveUp(on id: String, because failure: Failure = .refused) {
         releaseTap(for: id)
-        failedAppIDs.insert(id)
+        failedApps[id] = failure
     }
 
     private func releaseTap(for id: String) {
         taps[id]?.destroy()
         taps[id] = nil
+        watchdog.forget(id)
     }
 
     private func releaseAllTaps() {
         taps.values.forEach { $0.destroy() }
         taps.removeAll()
+        watchdog = TapWatchdog()
+    }
+}
+
+// MARK: - Keeping taps running
+
+/// Decides which changes of the output's sample rate rebuild the taps.
+///
+/// Bluetooth headphones switch between music quality (A2DP, 44.1 or 48 kHz)
+/// and call quality (HFP, 16 or 24 kHz) without becoming another device: only
+/// their sample rate changes. A running aggregate device can't follow that,
+/// and its app can go silent, so every tap is rebuilt at the new rate.
+///
+/// But building an aggregate device around AirPods can itself switch them to
+/// call quality, so rebuilding on every change could go round in circles:
+/// build, call quality, rebuild, music quality, rebuild… So after
+/// `maxRebuilds` rebuilds within `period`, the next change stops it: rate
+/// changes are then ignored until the output changes (and gets a new guard).
+struct RateChangeGuard {
+    static let maxRebuilds = 3
+    static let period: TimeInterval = 60
+
+    enum Decision: Equatable {
+        /// Nothing to do: the same rate, a failed reading, no taps to rebuild,
+        /// or rate changes are being ignored.
+        case ignore
+        /// Rebuild every tap.
+        case rebuild
+        /// One change too many: ignore rate changes from now on, and log why.
+        case stop
+    }
+
+    /// The rate the taps are built for. 0 if it couldn't be read, so that
+    /// any real reading counts as a change.
+    private(set) var rate: Double
+
+    /// When rate changes rebuilt the taps, within the last `period`.
+    private var rebuilds: [Date] = []
+
+    private var hasStopped = false
+
+    init(rate: Double) {
+        self.rate = rate
+    }
+
+    /// What a new reading of the output's rate means.
+    mutating func check(_ newRate: Double, hasTaps: Bool, at now: Date) -> Decision {
+        // A failed reading (0) isn't a rate. Remembering it would make the
+        // real change that follows look like no change at all.
+        guard !hasStopped, newRate > 0, newRate != rate else { return .ignore }
+        rate = newRate
+        guard hasTaps else { return .ignore }   // taps built from now on get the new rate
+
+        rebuilds.removeAll { now.timeIntervalSince($0) >= Self.period }
+        guard rebuilds.count < Self.maxRebuilds else {
+            hasStopped = true
+            return .stop
+        }
+        rebuilds.append(now)
+        return .rebuild
+    }
+}
+
+/// Notices a tap whose render callback has stopped coming while its app plays.
+///
+/// macOS can leave an aggregate device dormant, typically one built while
+/// Bluetooth headphones switch between music and call quality: starting it
+/// reports success, but its callback never runs, and the app stays silent.
+/// The device also idles on purpose while its app plays nothing, so a tap
+/// only has to run while its app says it's playing.
+///
+/// A tap has stalled when looks `stallLimit` apart find the same callback
+/// count, with the app playing at each of them. A stalled tap is rebuilt. If
+/// the new one stalls too without ever running, the app is let go: its own
+/// volume beats silence. Once a tap runs again, a later stall gets another
+/// rebuild. The mixer looks at every tap it reads, once a second.
+struct TapWatchdog {
+    static let stallLimit: TimeInterval = 2
+
+    enum Verdict: Equatable {
+        /// Running, idle on purpose, or not stalled for long enough yet.
+        case wait
+        /// Stalled: rebuild the tap.
+        case rebuild
+        /// The rebuilt tap stalled too: let the app go.
+        case giveUp
+    }
+
+    /// What the last look at an app's tap found.
+    private struct Look {
+        var callbacks: Int
+        var time: Date
+        /// Since when the app has been playing without a new callback, if it has.
+        var stalledSince: Date?
+    }
+
+    private var lastLooks: [String: Look] = [:]
+
+    /// Apps whose tap was rebuilt for stalling and hasn't run since.
+    private var rebuilt: Set<String> = []
+
+    /// One look at an app's tap, which the mixer is reading.
+    mutating func check(_ app: String, callbacks: Int, isPlaying: Bool, at now: Date) -> Verdict {
+        var stalledSince: Date? = isPlaying ? now : nil
+
+        // Compare with the last look, unless this is the first, or the first
+        // in a while (the Mac slept, say): then the clock starts now, so a
+        // gap between looks never passes for a stall.
+        if let last = lastLooks[app], now.timeIntervalSince(last.time) <= Self.stallLimit {
+            if callbacks != last.callbacks {
+                rebuilt.remove(app)   // it runs: a later stall gets a rebuild again
+            } else if isPlaying, let earlier = last.stalledSince {
+                stalledSince = earlier
+            }
+        }
+
+        guard let since = stalledSince, now.timeIntervalSince(since) >= Self.stallLimit else {
+            lastLooks[app] = Look(callbacks: callbacks, time: now, stalledSince: stalledSince)
+            return .wait
+        }
+        lastLooks[app] = nil   // a new tap counts from zero
+        if rebuilt.contains(app) { return .giveUp }
+        rebuilt.insert(app)
+        return .rebuild
+    }
+
+    /// The app's tap has just started reading: time it afresh.
+    mutating func restart(_ app: String) {
+        lastLooks[app] = nil
+    }
+
+    /// The app has no tap any more.
+    mutating func forget(_ app: String) {
+        lastLooks[app] = nil
+        rebuilt.remove(app)
     }
 }
 

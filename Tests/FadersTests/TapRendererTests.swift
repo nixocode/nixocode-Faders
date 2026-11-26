@@ -177,6 +177,20 @@ final class TapRendererTests: XCTestCase {
         XCTAssertEqual(output[0, 1, 0], -0.25)
     }
 
+    /// The watchdog's sign of life: every call counts, whatever the tap delivered.
+    func testCountsEveryCallback() {
+        let renderer = TapRenderer(gain: 1, layout: stereo)
+        let tap = stereoTap()
+        let output = BufferListFixture(channelsPerBuffer: [2], frames: 4)
+        XCTAssertEqual(renderer.callbackCount, 0)
+
+        render(renderer, from: tap, to: output)
+        tap.disable(buffer: 0)
+        render(renderer, from: tap, to: output)
+
+        XCTAssertEqual(renderer.callbackCount, 2)
+    }
+
     func testMissingTapAudioGivesSilence() {
         let tap = stereoTap()
         tap.disable(buffer: 0)

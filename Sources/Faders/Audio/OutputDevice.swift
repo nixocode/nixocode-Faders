@@ -116,6 +116,14 @@ struct OutputDevice: Equatable, Identifiable {
         }
     }
 
+    // MARK: Sample rate
+
+    /// The rate the device runs at, in Hz, or 0 if it can't be read. Bluetooth
+    /// headphones change it when they switch to call quality and back.
+    var sampleRate: Double {
+        id.read(kAudioDevicePropertyNominalSampleRate, defaultValue: Float64(0)) ?? 0
+    }
+
     // MARK: Change notifications
 
     /// Listeners that fire when this device's volume or mute changes — from the
@@ -124,5 +132,11 @@ struct OutputDevice: Equatable, Identifiable {
         [kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioDevicePropertyMute].map { selector in
             PropertyListener(id, selector, scope: kAudioDevicePropertyScopeOutput, onChange: onChange)
         }
+    }
+
+    /// A listener that fires when this device's sample rate changes. AirPods
+    /// switching to call quality stay the same device, so this is the only sign.
+    func observeSampleRate(_ onChange: @escaping @MainActor () -> Void) -> PropertyListener {
+        PropertyListener(id, kAudioDevicePropertyNominalSampleRate, onChange: onChange)
     }
 }
