@@ -109,7 +109,9 @@ final class TapRenderer: @unchecked Sendable {
 struct RenderLayout: Equatable {
     /// The input buffers that hold the tap's audio. The aggregate device lists the
     /// output device's own inputs first (say, the AirPods microphone) and the tap
-    /// after them, so the tap's buffers are always the last ones.
+    /// after them, so the tap's buffers are always the last ones. A microphone
+    /// that Faders switched off keeps its place in the list, with no data in its
+    /// buffer, so these positions hold either way.
     let tapBuffers: Range<Int>
 
     /// The output channels (0-based, counted across all output buffers) that get

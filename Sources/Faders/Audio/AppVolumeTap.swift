@@ -138,6 +138,8 @@ final class AppVolumeTap {
                         },
                         "create render callback"   // the permission prompt waits in here
                     )
+                    // Before the first start, so the output's microphone is never switched on.
+                    Self.leaveDeviceInputsOff(device: device, procID: io.procID, tapBuffers: renderer.layout.tapBuffers, appName: appName)
                 }
                 if !io.isStarted {
                     try Self.check(AudioDeviceStart(device, io.procID), "start reading \(appName)")
@@ -255,10 +257,14 @@ final class AppVolumeTap {
     /// that both sides use float samples (the renderer's only format).
     ///
     /// If the output device has a microphone (AirPods, USB headsets), the
-    /// aggregate device includes its input streams ahead of the tap's, and keeps
-    /// them running: neither `kAudioDevicePropertyIOProcStreamUsage` nor
-    /// `kAudioSubDeviceInputChannelsKey` switches them off (both tried on
-    /// macOS 27). The renderer simply never reads them.
+    /// aggregate device includes its input streams ahead of the tap's. The
+    /// renderer never reads them, and `leaveDeviceInputsOff` tells Core Audio
+    /// so, which should keep the microphone switched off: AirPods drop to call
+    /// quality while theirs is in use. Core Audio still lists those streams in
+    /// the render callback's input, only with empty buffers, which may be why
+    /// an earlier try of the same property (on macOS 27) looked as if it
+    /// changed nothing. `kAudioSubDeviceInputChannelsKey` didn't switch them
+    /// off either.
     private func readLayout(output: OutputDevice) throws -> RenderLayout {
         let tapFormat = tapID.read(kAudioTapPropertyFormat, defaultValue: AudioStreamBasicDescription())
         let deviceInputs = output.id.streamFormats(scope: kAudioObjectPropertyScopeInput)
@@ -294,6 +300,63 @@ final class AppVolumeTap {
             throw TapError(step: "use this audio format (\(outputs.first?.summary ?? "no output"))", status: noErr)
         }
         return layout
+    }
+
+    // MARK: - Leaving the output's microphone off
+
+    /// Which of the aggregate device's input streams the render callback uses,
+    /// in the form `kAudioDevicePropertyIOProcStreamUsage` takes: 0 for the
+    /// output device's own (its microphone), which come first, and 1 from the
+    /// tap's first stream on. Only streams known to be the device's go off.
+    ///
+    /// Nil when there's nothing to switch off, or when the streams don't add
+    /// up: a list with every stream off would silence the tap too.
+    static func inputStreamUsage(streamCount: Int, tapBuffers: Range<Int>) -> [UInt32]? {
+        let firstTapStream = tapBuffers.lowerBound
+        guard firstTapStream > 0, streamCount > firstTapStream else { return nil }
+        return (0..<streamCount).map { stream -> UInt32 in stream < firstTapStream ? 0 : 1 }
+    }
+
+    /// Tells Core Audio that the render callback reads only the tap's streams,
+    /// so it has no reason to switch on the output's microphone. Called once,
+    /// between creating the callback and starting it for the first time; the
+    /// setting stays with the callback.
+    ///
+    /// If Core Audio refuses, the tap still works (the renderer never reads
+    /// the microphone anyway), so that's only logged.
+    private static func leaveDeviceInputsOff(
+        device: AudioObjectID,
+        procID: AudioDeviceIOProcID?,
+        tapBuffers: Range<Int>,
+        appName: String
+    ) {
+        let streamCount = device.readArray(
+            kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput, defaultValue: AudioStreamID.unknown
+        ).count
+        guard let procID, let usage = inputStreamUsage(streamCount: streamCount, tapBuffers: tapBuffers) else { return }
+        let offCount = usage.filter { $0 == 0 }.count
+
+        // A C struct that ends in an array with one entry per stream:
+        //   { void *mIOProc; UInt32 mNumberStreams; UInt32 mStreamIsOn[mNumberStreams]; }
+        let pointerSize = MemoryLayout<UnsafeMutableRawPointer>.size
+        let headerSize = pointerSize + MemoryLayout<UInt32>.size
+        let byteCount = headerSize + usage.count * MemoryLayout<UInt32>.size
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: MemoryLayout<UnsafeMutableRawPointer>.alignment)
+        defer { raw.deallocate() }
+        raw.storeBytes(of: unsafeBitCast(procID, to: UnsafeMutableRawPointer.self), as: UnsafeMutableRawPointer.self)
+        raw.storeBytes(of: UInt32(usage.count), toByteOffset: pointerSize, as: UInt32.self)
+        for (index, isOn) in usage.enumerated() {
+            raw.storeBytes(of: isOn, toByteOffset: headerSize + index * MemoryLayout<UInt32>.size, as: UInt32.self)
+        }
+
+        var address = AudioObjectPropertyAddress(kAudioDevicePropertyIOProcStreamUsage, kAudioObjectPropertyScopeInput)
+        let status = AudioObjectSetPropertyData(device, &address, 0, nil, UInt32(byteCount), raw)
+        if status == noErr {
+            Self.log.info("\(appName, privacy: .public): the output's \(offCount) input stream(s) stay off")
+        } else {
+            let error = TapError(step: "switch off the output's \(offCount) input stream(s)", status: status)
+            Self.log.error("\(appName, privacy: .public): \(error.localizedDescription, privacy: .public); the tap works anyway")
+        }
     }
 
     // MARK: - Teardown (reverse order of setup)

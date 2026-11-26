@@ -26,6 +26,37 @@ final class VolumeCurveTests: XCTestCase {
     }
 }
 
+/// The input streams Faders tells Core Audio it uses: only the tap's, so the
+/// output's microphone can stay off.
+final class InputStreamUsageTests: XCTestCase {
+
+    /// AirPods: the microphone's stream comes first, then the tap's.
+    func testTheMicrophoneGoesOff() {
+        XCTAssertEqual(AppVolumeTap.inputStreamUsage(streamCount: 2, tapBuffers: 1..<2), [0, 1])
+    }
+
+    func testEveryDeviceInputGoesOff() {
+        XCTAssertEqual(AppVolumeTap.inputStreamUsage(streamCount: 4, tapBuffers: 2..<4), [0, 0, 1, 1])
+    }
+
+    /// Speakers have no inputs, so there's nothing to tell Core Audio.
+    func testNothingToDoWithoutAMicrophone() {
+        XCTAssertNil(AppVolumeTap.inputStreamUsage(streamCount: 1, tapBuffers: 0..<1))
+    }
+
+    /// Only streams known to be the device's go off.
+    func testAnUnexpectedStreamAfterTheTapStaysOn() {
+        XCTAssertEqual(AppVolumeTap.inputStreamUsage(streamCount: 3, tapBuffers: 1..<2), [0, 1, 1])
+    }
+
+    /// Fewer streams than the layout expects, or none read at all: switching
+    /// them all off could silence the tap, so better leave them alone.
+    func testNeverSwitchesOffTheTap() {
+        XCTAssertNil(AppVolumeTap.inputStreamUsage(streamCount: 1, tapBuffers: 1..<2))
+        XCTAssertNil(AppVolumeTap.inputStreamUsage(streamCount: 0, tapBuffers: 1..<2))
+    }
+}
+
 /// How the renderer tells real sound from the silence macOS hands over when
 /// Faders isn't allowed to hear an app.
 final class HeardSoundTests: XCTestCase {
@@ -65,7 +96,7 @@ final class HeardSoundTests: XCTestCase {
         XCTAssertTrue(renderer.hasHeardSound)
     }
 
-    /// AirPods' microphone is always live; it must not pass for the app's sound.
+    /// Should AirPods' microphone be live after all, it must not pass for the app's sound.
     func testDeviceMicrophoneDoesNotCount() {
         let renderer = TapRenderer(gain: 1, layout: RenderLayout(tapBuffers: 1..<2, left: 0, right: 1))
         let input = BufferListFixture(channelsPerBuffer: [1, 2], frames: 8)

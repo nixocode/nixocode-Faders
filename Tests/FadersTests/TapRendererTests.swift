@@ -162,6 +162,21 @@ final class TapRendererTests: XCTestCase {
         XCTAssertEqual(output[0, 1, 0], -0.25)
     }
 
+    /// With the microphone switched off, Core Audio still lists its stream,
+    /// only without data, so the tap's audio is where it always was.
+    func testSwitchedOffMicrophoneKeepsItsPlace() {
+        let input = BufferListFixture(channelsPerBuffer: [1, 2], frames: 4)
+        input.disable(buffer: 0)                        // the microphone
+        input.fill(buffer: 1, channel: 0, with: 0.5)    // the tap
+        input.fill(buffer: 1, channel: 1, with: -0.25)
+        let output = BufferListFixture(channelsPerBuffer: [2], frames: 4)
+
+        render(TapRenderer(gain: 1, layout: RenderLayout(tapBuffers: 1..<2, left: 0, right: 1)), from: input, to: output)
+
+        XCTAssertEqual(output[0, 0, 0], 0.5)
+        XCTAssertEqual(output[0, 1, 0], -0.25)
+    }
+
     func testMissingTapAudioGivesSilence() {
         let tap = stereoTap()
         tap.disable(buffer: 0)
