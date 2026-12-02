@@ -1,6 +1,8 @@
 # Builds Faders on GitHub's macOS runners for every push and pull request.
-# Every push to `main` also publishes (or updates) the GitHub Release for the
-# version in Support/Info.plist — bump CFBundleShortVersionString to ship a new one.
+# A push to `main` also publishes a GitHub Release for the version in
+# Support/Info.plist, but only if that version hasn't been released yet: bump
+# CFBundleShortVersionString to ship a new one. A push that doesn't bump it
+# (docs, CI) is built and tested as usual and publishes nothing.
 name: Build
 
 on:
@@ -14,13 +16,27 @@ on:
 permissions:
   contents: read
 
+# One run per branch or pull request at a time. A new push to a pull request
+# cancels its older run; runs on `main` always finish, so a release is never
+# cut off halfway.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     runs-on: macos-26
+    timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      # Every action here is pinned to an exact commit, with its version in the
+      # comment: a tag can be moved, a commit can't. Dependabot keeps the pins
+      # current (.github/dependabot.yml).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Nothing in this job pushes, so don't leave the token in .git/config.
+          persist-credentials: false
 
       - name: Show toolchain
         run: |
@@ -35,7 +51,7 @@ jobs:
         run: ./scripts/build-app.sh
 
       - name: Upload build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Faders
           path: build/Faders.zip
@@ -48,40 +64,77 @@ jobs:
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write       # needed to publish releases
       id-token: write       # lets the attest step get a signing certificate
       attestations: write   # lets the attest step save the provenance record
+    env:
+      TAG: v${{ needs.build.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Check this version isn't released yet
+        id: guard
+        # A published version is never touched again: its zip, checksum and
+        # provenance stay exactly what people downloaded. If its tag already
+        # exists, the job ends here, successfully. If GitHub can't be asked,
+        # the step fails rather than guess.
+        run: |
+          set -euo pipefail
+          if [ "$TAG" = "v" ]; then
+            echo "::error::Couldn't read the version from Support/Info.plist."
+            exit 1
+          fi
+          existing="$(git ls-remote --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${TAG}")"
+          if [ -n "$existing" ]; then
+            echo "::notice::${TAG} is already released, so nothing was published. To release, bump CFBundleShortVersionString in Support/Info.plist."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.guard.outputs.publish == 'true'
         with:
           name: Faders
 
       - name: Checksum
+        if: steps.guard.outputs.publish == 'true'
         id: checksum
         run: echo "sha256=$(sha256sum Faders.zip | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
       - name: Record where the zip came from
+        if: steps.guard.outputs.publish == 'true'
         # Signed build provenance: anyone can confirm a download was built by
         # this workflow, from this commit, with
         #   gh attestation verify Faders.zip -R nixocode/nixocode-Faders
-        # Pinned to an exact commit (v4.2.2), like the release action below.
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: Faders.zip
 
-      - name: Publish release
-        # Pinned to an exact commit (v2.6.2): a tag can be moved, a commit can't.
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
+      - name: Upload the release as a draft
+        if: steps.guard.outputs.publish == 'true'
+        id: release
+        # With immutable releases on, a published release can't take new files,
+        # so the zip goes onto a draft first and the next step publishes it.
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          tag_name: v${{ needs.build.outputs.version }}
+          tag_name: ${{ env.TAG }}
           name: Faders ${{ needs.build.outputs.version }}
           target_commitish: ${{ github.sha }}
           files: Faders.zip
+          draft: true
           # Shown above the generated notes.
           body: |
             SHA-256 of `Faders.zip`: `${{ steps.checksum.outputs.sha256 }}`
 
             To check that a download was built here, from this release's commit: `gh attestation verify Faders.zip -R nixocode/nixocode-Faders`
           generate_release_notes: true
-          make_latest: true
+
+      - name: Publish the release
+        if: steps.guard.outputs.publish == 'true'
+        # Publishing creates the tag on this commit and marks it the latest
+        # release. From here on, the release can't be changed.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+        run: gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" -F draft=false -f make_latest=true

@@ -1,0 +1,19 @@
+# Dependabot opens a pull request when something Faders depends on has a newer
+# version. Each one runs the full build and tests before it can be merged.
+version: 2
+updates:
+  # The actions in .github/workflows. They're pinned to exact commits, and
+  # Dependabot moves the pin and its version comment together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Swift packages (swift-atomics), from Package.swift and Package.resolved.
+  - package-ecosystem: swift
+    directory: /
+    schedule:
+      interval: weekly

@@ -73,7 +73,8 @@ If you click **Don't Allow**, nothing breaks: your apps keep playing normally an
 - **Apps you don't touch are left alone.** Faders only steps in for an app once you move its slider away from 100%.
 - **Your sound always comes back.** The audio taps Faders creates are private to it, and macOS removes them the moment Faders quits or crashes, so every app goes back to playing normally. **Reset All** does the same at any time.
 - **It never leaves an app silent by mistake.** If macOS doesn't let Faders hear an app (for example, you clicked Don't Allow), Faders notices that only silence comes through, lets the app go and shows the permission hint.
-- **Small enough to read.** About 1,900 lines of commented Swift and one dependency, Apple's own [swift-atomics](https://github.com/apple/swift-atomics). Release builds are made by [GitHub Actions](.github/workflows/build.yml) from this public source.
+- **Small enough to read.** About 2,300 lines of commented Swift and one dependency, Apple's own [swift-atomics](https://github.com/apple/swift-atomics). Release builds are made by [GitHub Actions](.github/workflows/build.yml) from this public source.
+- **Found a security problem?** Please report it privately; see [SECURITY.md](SECURITY.md).
 
 ## How it works
 

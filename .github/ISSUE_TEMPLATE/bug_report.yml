@@ -1,0 +1,45 @@
+name: Bug report
+description: Something in Faders doesn't work the way it should
+labels: [bug]
+body:
+  - type: input
+    id: faders-version
+    attributes:
+      label: Faders version
+      placeholder: "1.2.0"
+    validations:
+      required: true
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS version
+      description: Apple menu → About This Mac
+      placeholder: "macOS 26.1"
+    validations:
+      required: true
+  - type: input
+    id: output-device
+    attributes:
+      label: Output device
+      description: Where the sound was playing
+      placeholder: "AirPods Pro, MacBook speakers, USB headset…"
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: App affected
+      placeholder: "Spotify, Safari, Discord…"
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you expected, what happened instead, and how to make it happen again
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (optional)
+      description: "Run this in Terminal right after the problem and paste the output: log show --last 10m --predicate 'subsystem == \"Faders\"'"
+      render: text
